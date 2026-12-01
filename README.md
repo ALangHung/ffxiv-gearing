@@ -174,6 +174,19 @@ npm run deploy                                 # 部署 Worker，完成後會顯
 npx wrangler secret put DISCORD_WEBHOOK_URL   # 在 worker/ 目錄執行，依提示貼上 Webhook 網址
 ```
 
+**Discord 查詢**：查詢日本時間最近一次週二 10:00（即上次每週摘要）起的回報筆數與目前的資料庫大小，只有伺服器管理員可用。
+
+- `/stats` 斜線指令：回覆統計，只有下指令的人看得到。
+- 統計面板：由 bot 在頻道發出帶「查詢」按鈕的訊息，釘選後即可常駐；點擊按鈕會以最新統計更新面板本身（頻道中的人都看得到）。
+
+設定方式：
+
+1. 在 [Discord Developer Portal](https://discord.com/developers/applications) 建立 Application，將 **General Information** 的 Public Key 填入 `wrangler.jsonc` 的 `DISCORD_PUBLIC_KEY`，執行 `npm run deploy`。
+2. 在同一頁把 **Interactions Endpoint URL** 設為 `https://<Worker 網址>/interactions` 並儲存（Discord 會先測試簽章驗證，通過才能儲存）。
+3. 以 `https://discord.com/oauth2/authorize?client_id=<Application ID>&scope=bot+applications.commands&permissions=3072` 將 Application 與 bot 加入伺服器（3072 為檢視頻道與傳送訊息，用於發出面板）。
+4. 在專案根目錄的 `.env.local` 設定 `DISCORD_APP_ID`、`DISCORD_GUILD_ID`（伺服器 ID）、`DISCORD_BOT_TOKEN`（**Bot** 頁面的 Token，只在本機腳本使用，不放進 Worker），在 `worker/` 目錄執行 `npm run commands:register` 註冊斜線指令。
+5. 在 `.env.local` 設定 `DISCORD_PANEL_CHANNEL_ID`（在頻道名稱上按右鍵 → 複製頻道 ID），在 `worker/` 目錄執行 `npm run panel:post` 發出面板（或以 `npm run panel:post -- <頻道 ID>` 發到其他頻道），再於 Discord 中釘選該訊息。
+
 
 ## 更新紀錄
 

@@ -21,6 +21,8 @@
     // 部署的網站與開發伺服器（rspack serve，見 ../rspack.config.cjs 的 REPORT_IN_DEV）
     "ALLOWED_ORIGINS": "https://alanghung.github.io http://localhost:8714",
     // 資料庫大小的通知門檻（MB，免費方案上限 500 MB）；通知送到 DISCORD_WEBHOOK_URL（secret，見 src/index.ts）
-    "SIZE_ALERT_MB": "250 400"
+    "SIZE_ALERT_MB": "250 400",
+    // Discord 斜線指令（見 src/index.ts）：填入 Discord Application 的 Public Key（公開資訊，不需 secret）；空字串時不受理
+    "DISCORD_PUBLIC_KEY": "a08f29976dc85261ac93dc1a6a9c2b94aaefa0109a07d6209583f5f709f5a5dc"
   }
 }

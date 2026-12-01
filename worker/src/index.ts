@@ -9,6 +9,12 @@
 // - 寫入失敗（回應 500，例如資料庫已滿）時，每小時最多通知一次；
 // - 每週摘要：排程（wrangler.jsonc 的 triggers，日本時間每週二 10:00）通知過去一週的回報筆數與資料庫大小。
 // 通知在回應送出後才執行（waitUntil），不會延遲回報請求。
+//
+// Discord 斜線指令（設定 DISCORD_PUBLIC_KEY 才會啟用，指令以 ../scripts/register-commands.mjs 註冊）：
+// Discord 將指令與按鈕點擊送到 POST /interactions。統計內容為日本時間最近一次週二 10:00（即上次每週摘要）起的回報筆數與資料庫大小：
+// - /stats 回覆統計，只有下指令的人看得到；
+// - 面板：以 ../scripts/post-panel.mjs 由 bot 在頻道發出帶「查詢」按鈕的訊息（可釘選），管理員點擊後以最新統計更新面板本身。
+//   面板不以斜線指令發出，是因為指令的回覆會一直顯示「某人已使用 /指令」。
 
 // 只用到 Workers 與 D1 的一小部分，自行宣告型別，不必為了型別檢查安裝 @cloudflare/workers-types
 interface D1Result<T = Record<string, unknown>> {
@@ -42,6 +48,8 @@ interface Env {
   SIZE_ALERT_MB: string,
   /** Discord 頻道的 Webhook 網址（secret），未設定時不通知 */
   DISCORD_WEBHOOK_URL?: string,
+  /** Discord Application 的 Public Key（十六進位），用於驗證斜線指令的簽章；空字串時不受理斜線指令 */
+  DISCORD_PUBLIC_KEY: string,
 }
 
 /** 請求內容上限（位元組）；各欄位的大小限制由資料表的 CHECK 約束判斷 */
@@ -134,25 +142,147 @@ async function reportFailure(env: Env, message: string): Promise<void> {
   await notifyOnce(env, `error-${hour}`, async () => `❌ 回報寫入失敗\n${message.slice(0, 500)}`);
 }
 
+/** 指定時間（毫秒）之後的回報筆數，以及目前的資料庫大小（位元組） */
+async function statsSince(env: Env, since: number): Promise<{ count: number, size: number }> {
+  const { results: [ stats ], meta } = await env.DB.prepare(
+    'select count(*) as count from optimizer_reports where created_at >= ?1')
+    .bind(new Date(since).toISOString()).run<{ count: number }>();
+  return { count: stats.count, size: meta.size_after };
+}
+
 /** 每週摘要：過去一週（排程時間往前 7 天）的回報筆數與目前的資料庫大小 */
 async function weeklySummary(env: Env, scheduledTime: number): Promise<void> {
-  const since = new Date(scheduledTime - 7 * 24 * 3600_000).toISOString();
   // 以排程日期為 key，排程重複執行時也只通知一次
   await notifyOnce(env, `weekly-${new Date(scheduledTime).toISOString().slice(0, 10)}`, async () => {
-    const { results: [ stats ], meta } = await env.DB.prepare(
-      'select count(*) as count from optimizer_reports where created_at >= ?1').bind(since).run<{ count: number }>();
+    const { count, size } = await statsSince(env, scheduledTime - 7 * 24 * 3600_000);
     return [
       '📊 每週回報摘要',
-      `過去一週收到 ${stats.count} 筆回報`,
-      formatSize(meta.size_after),
+      `過去一週收到 ${count} 筆回報`,
+      formatSize(size),
     ].join('\n');
   });
+}
+
+// ---- Discord 斜線指令
+
+/** 日本時間與 UTC 的時差（日本沒有日光節約時間） */
+const JST_OFFSET = 9 * 3600_000;
+
+/** 最近一個已經過去（含此刻）的日本時間週二 10:00，與每週摘要的排程時間相同 */
+function lastTuesday10Jst(now: number): number {
+  const jst = new Date(now + JST_OFFSET);
+  const daysSince = (jst.getUTCDay() - 2 + 7) % 7;
+  const time = Date.UTC(jst.getUTCFullYear(), jst.getUTCMonth(), jst.getUTCDate() - daysSince, 10) - JST_OFFSET;
+  // 今天是週二但還沒到 10:00 時，改取前一週
+  return time > now ? time - 7 * 24 * 3600_000 : time;
+}
+
+/**
+ * Discord 的時間標記：由 Discord 依檢視者的語言與時區顯示，例如 f 為「2026年12月1日 10:00」、R 為「3 分鐘前」（會自動更新）。
+ * 格式見 Discord 文件的 Message Formatting。
+ */
+const discordTime = (time: number, style: 'f' | 'R') => `<t:${Math.floor(time / 1000)}:${style}>`;
+
+const hexToBytes = (hex: string) => new Uint8Array(hex.match(/../g)!.map(byte => parseInt(byte, 16)));
+
+/** 驗證請求確實來自 Discord（Ed25519 簽署「時間戳記 + 內容」）；Discord 設定 Endpoint 時會以錯誤的簽章測試，必須拒絕 */
+async function verifyDiscord(request: Request, body: string, publicKey: string): Promise<boolean> {
+  const signature = request.headers.get('X-Signature-Ed25519');
+  const timestamp = request.headers.get('X-Signature-Timestamp');
+  if (signature === null || timestamp === null || !/^[0-9a-f]{128}$/i.test(signature)) return false;
+  try {
+    const key = await crypto.subtle.importKey('raw', hexToBytes(publicKey), { name: 'Ed25519' }, false, ['verify']);
+    return await crypto.subtle.verify('Ed25519', key, hexToBytes(signature), new TextEncoder().encode(timestamp + body));
+  } catch {
+    return false;
+  }
+}
+
+/** 只用到的欄位；完整格式見 Discord 的 Interaction 文件 */
+interface Interaction {
+  /** 1 為 PING（設定 Endpoint 時的測試），2 為斜線指令，3 為按鈕等訊息元件 */
+  type: number,
+  /** 斜線指令為 name，按鈕為 custom_id */
+  data?: { name?: string, custom_id?: string },
+  /** 在伺服器中才有；permissions 為點擊者在該頻道的權限（十進位字串的位元旗標） */
+  member?: { permissions: string },
+}
+
+/** 管理員權限（ADMINISTRATOR）的位元，與斜線指令的 default_member_permissions: '0' 一致 */
+const ADMINISTRATOR = 1n << 3n;
+
+/** 面板按鈕的 custom_id；../scripts/post-panel.mjs 發出的面板使用同一個值 */
+const PANEL_REFRESH = 'stats-refresh';
+
+/** 回報統計的訊息內容：日本時間最近一次週二 10:00 起的回報筆數與目前的資料庫大小 */
+async function statsContent(env: Env, now: number): Promise<string[]> {
+  const since = lastTuesday10Jst(now);
+  const { count, size } = await statsSince(env, since);
+  return [
+    '📊 回報統計',
+    `${discordTime(since, 'f')} 起收到 ${count} 筆回報`,
+    formatSize(size),
+  ];
+}
+
+/** 面板：統計內容、更新時間與查詢按鈕 */
+async function panelMessage(env: Env) {
+  const now = Date.now();
+  return {
+    content: [
+      ...await statsContent(env, now),
+      `最後更新：${discordTime(now, 'f')}（${discordTime(now, 'R')}）`,
+    ].join('\n'),
+    components: [ {
+      type: 1, // ACTION_ROW
+      components: [ { type: 2, style: 1, label: '查詢', emoji: { name: '🔄' }, custom_id: PANEL_REFRESH } ], // 按鈕
+    } ],
+    allowed_mentions: { parse: [] },
+  };
+}
+
+/** 回覆互動：只有操作的人看得到（ephemeral），且不解析訊息中的提及 */
+const ephemeralReply = (content: string) => json(200, {
+  type: 4, // CHANNEL_MESSAGE_WITH_SOURCE
+  data: { content, flags: 64, allowed_mentions: { parse: [] } },
+}, {});
+
+async function handleInteraction(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'POST') return json(405, { message: '只接受 POST' }, { 'Allow': 'POST' });
+  const body = await request.text();
+  if (!await verifyDiscord(request, body, env.DISCORD_PUBLIC_KEY)) return json(401, { message: '簽章錯誤' }, {});
+
+  const interaction = JSON.parse(body) as Interaction;
+  switch (interaction.type) {
+    case 1: // PING
+      return json(200, { type: 1 }, {}); // PONG
+
+    case 2: // 斜線指令（是否可用由註冊時的 default_member_permissions 決定）
+      if (interaction.data?.name === 'stats') return ephemeralReply((await statsContent(env, Date.now())).join('\n'));
+      return ephemeralReply(`不支援的指令：${interaction.data?.name}`);
+
+    case 3: { // 按鈕：看得到頻道的人都能點，因此自行檢查是否為管理員
+      if (interaction.data?.custom_id !== PANEL_REFRESH) return ephemeralReply('不支援的操作');
+      if (interaction.member === undefined || (BigInt(interaction.member.permissions) & ADMINISTRATOR) === 0n) {
+        return ephemeralReply('只有伺服器管理員可以查詢');
+      }
+      return json(200, { type: 7, data: await panelMessage(env) }, {}); // UPDATE_MESSAGE：更新面板本身
+    }
+
+    default:
+      return json(400, { message: '不支援的互動類型' }, {});
+  }
 }
 
 // ---- 請求處理
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // Discord 的請求不帶 Origin，以簽章驗證來源
+    if (new URL(request.url).pathname === '/interactions' && env.DISCORD_PUBLIC_KEY !== '') {
+      return handleInteraction(request, env);
+    }
+
     const origin = request.headers.get('Origin');
     if (origin !== null && !env.ALLOWED_ORIGINS.split(/\s+/).includes(origin)) {
       return json(403, { message: '不允許的來源' }, {});
