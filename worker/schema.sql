@@ -42,6 +42,13 @@ create table if not exists optimizer_reports (
 create index if not exists optimizer_reports_created_at on optimizer_reports (created_at);
 create index if not exists optimizer_reports_run_id on optimizer_reports (run_id);
 
+-- 已送出的通知（見 src/index.ts 的 notifyOnce）：同一個 key 只通知一次，key 含日期或小時，藉此限制通知頻率；
+-- 以 insert or ignore 搶先寫入成功的請求才送出，同時有多個請求時也不會重複通知
+create table if not exists notifications (
+  key text primary key,
+  sent_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+) strict;
+
 -- id 從 1001 開始：先前存在 Supabase 的回報（id 不到 1000）已存入 ../test/optimizer/field-cases，
 -- 重播腳本以已保存的最大 id 作為取回進度，新資料庫的 id 必須接續在這之後。
 -- 利用 autoincrement 不會產生小於曾用過最大 id 的特性：新增一筆 id 1000 的資料後立即刪除。
