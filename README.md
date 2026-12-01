@@ -168,7 +168,7 @@ npm run deploy                                 # 部署 Worker，完成後會顯
 
 之後修改 Worker 程式或允許的來源（`wrangler.jsonc` 的 `ALLOWED_ORIGINS`）時，重新執行 `npm run deploy` 即可。本機測試可用 `npm run db:init` 與 `npm run dev`。
 
-**Discord 通知**：資料庫大小超過門檻（`wrangler.jsonc` 的 `SIZE_ALERT_MB`，預設 250 MB 與 400 MB，免費方案上限 500 MB）時每天最多通知一次，寫入失敗時每小時最多通知一次。通知送到 Discord 頻道的 Webhook，網址以 secret 保存，不放在專案中：
+**Discord 通知**：資料庫大小超過門檻（`wrangler.jsonc` 的 `SIZE_ALERT_MB`，預設 250 MB 與 400 MB，免費方案上限 500 MB）時每天最多通知一次，寫入失敗時每小時最多通知一次；另外每週二 10:00（日本時間，`wrangler.jsonc` 的 `triggers`）通知過去一週的回報筆數與資料庫大小。通知送到 Discord 頻道的 Webhook，網址以 secret 保存，不放在專案中：
 
 ```bash
 npx wrangler secret put DISCORD_WEBHOOK_URL   # 在 worker/ 目錄執行，依提示貼上 Webhook 網址

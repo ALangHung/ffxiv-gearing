@@ -5,6 +5,10 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "workers_dev": true,
+  // 每週摘要（見 src/index.ts 的 weeklySummary）：cron 以 UTC 計算，週二 01:00 UTC 即日本時間週二 10:00
+  "triggers": {
+    "crons": ["0 1 * * 2"]
+  },
   "d1_databases": [
     {
       "binding": "DB",

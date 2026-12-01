@@ -6,7 +6,8 @@
 //
 // 通知（設定 DISCORD_WEBHOOK_URL 這個 secret 才會啟用）：
 // - 新增回報後資料庫大小超過 SIZE_ALERT_MB 的門檻時，每個門檻每天最多通知一次；
-// - 寫入失敗（回應 500，例如資料庫已滿）時，每小時最多通知一次。
+// - 寫入失敗（回應 500，例如資料庫已滿）時，每小時最多通知一次；
+// - 每週摘要：排程（wrangler.jsonc 的 triggers，日本時間每週二 10:00）通知過去一週的回報筆數與資料庫大小。
 // 通知在回應送出後才執行（waitUntil），不會延遲回報請求。
 
 // 只用到 Workers 與 D1 的一小部分，自行宣告型別，不必為了型別檢查安裝 @cloudflare/workers-types
@@ -28,6 +29,11 @@ interface ExecutionContext {
   waitUntil: (promise: Promise<unknown>) => void,
 }
 
+interface ScheduledController {
+  /** 排程預定執行的時間（毫秒） */
+  scheduledTime: number,
+}
+
 interface Env {
   DB: D1Database,
   /** 允許的來源，以空白分隔；瀏覽器以外的請求沒有 Origin，不受此限制 */
@@ -45,6 +51,11 @@ const MAX_BODY_BYTES = 2_000_000;
 const D1_FREE_LIMIT_MB = 500;
 
 const MB = 1024 * 1024;
+
+/** 目前的資料庫大小：1 MB 以上為「X / 500 MB」，未滿 1 MB 改以 KB 呈現，避免顯示為 0.0 */
+const formatSize = (bytes: number) => bytes >= MB ?
+  `目前 ${(bytes / MB).toFixed(1)} / ${D1_FREE_LIMIT_MB} MB` :
+  `目前 ${Math.round(bytes / 1024)} KB / ${D1_FREE_LIMIT_MB} MB`;
 
 // ?1 為原始 JSON。-> 取出 JSON 文字（物件欄位），->> 取出 SQL 值（純量欄位）；JSON null 一律視為未提供。
 const INSERT_REPORT = `
@@ -111,7 +122,7 @@ async function checkSize(env: Env, sizeBytes: number): Promise<void> {
     // 最高的門檻以 🚨 標示，其餘以 ⚠️ 標示
     return [
       `${threshold === thresholds[0] ? '🚨' : '⚠️'} 資料庫已超過 ${threshold} MB`,
-      `目前 ${(sizeBytes / MB).toFixed(1)} / ${D1_FREE_LIMIT_MB} MB`,
+      formatSize(sizeBytes),
       `共 ${stats.total} 筆回報，最近一小時新增 ${stats.lastHour} 筆。`,
     ].join('\n');
   });
@@ -121,6 +132,21 @@ async function checkSize(env: Env, sizeBytes: number): Promise<void> {
 async function reportFailure(env: Env, message: string): Promise<void> {
   const hour = new Date().toISOString().slice(0, 13);
   await notifyOnce(env, `error-${hour}`, async () => `❌ 回報寫入失敗\n${message.slice(0, 500)}`);
+}
+
+/** 每週摘要：過去一週（排程時間往前 7 天）的回報筆數與目前的資料庫大小 */
+async function weeklySummary(env: Env, scheduledTime: number): Promise<void> {
+  const since = new Date(scheduledTime - 7 * 24 * 3600_000).toISOString();
+  // 以排程日期為 key，排程重複執行時也只通知一次
+  await notifyOnce(env, `weekly-${new Date(scheduledTime).toISOString().slice(0, 10)}`, async () => {
+    const { results: [ stats ], meta } = await env.DB.prepare(
+      'select count(*) as count from optimizer_reports where created_at >= ?1').bind(since).run<{ count: number }>();
+    return [
+      '📊 每週回報摘要',
+      `過去一週收到 ${stats.count} 筆回報`,
+      formatSize(meta.size_after),
+    ].join('\n');
+  });
 }
 
 // ---- 請求處理
@@ -168,5 +194,10 @@ export default {
       return json(500, { message: '新增回報失敗' }, cors);
     }
     return new Response(null, { status: 201, headers: cors });
+  },
+
+  /** 排程只有每週摘要一種（見 wrangler.jsonc 的 triggers） */
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(weeklySummary(env, controller.scheduledTime));
   },
 };
