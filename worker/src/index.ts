@@ -13,8 +13,9 @@
 // Discord 斜線指令（設定 DISCORD_PUBLIC_KEY 才會啟用，指令以 ../scripts/register-commands.mjs 註冊）：
 // Discord 將指令與按鈕點擊送到 POST /interactions。統計內容為日本時間最近一次週二 10:00（即上次每週摘要）起的回報筆數與資料庫大小：
 // - /stats 回覆統計，只有下指令的人看得到；
-// - 面板：以 ../scripts/post-panel.mjs 由 bot 在頻道發出帶「查詢」按鈕的訊息（可釘選），管理員點擊後以最新統計更新面板本身。
-//   面板不以斜線指令發出，是因為指令的回覆會一直顯示「某人已使用 /指令」。
+// - 面板：由 bot 在頻道發出帶「查詢」按鈕的訊息，管理員點擊後以最新統計更新面板本身；
+// - /panel 刪除目前的面板，在下指令的頻道重新發出（面板位置記錄在 discord_panel 資料表）。
+//   面板由 bot 直接發出，不當作指令的回覆，是因為指令的回覆會一直顯示「某人已使用 /指令」；/panel 本身的回覆只有下指令的人看得到，成功時會刪除。
 
 // 只用到 Workers 與 D1 的一小部分，自行宣告型別，不必為了型別檢查安裝 @cloudflare/workers-types
 interface D1Result<T = Record<string, unknown>> {
@@ -87,16 +88,26 @@ function json(status: number, body: unknown, headers: Record<string, string>): R
 /** D1 無法使用（例如資料庫已滿）時，改以記憶體記錄已通知的 key；只在同一個 isolate 內有效，用於避免連續大量通知 */
 const notifiedInMemory = new Set<string>();
 
+/** 以 bot 身分呼叫 Discord API（path 為 /api/v10 之後的部分）；失敗時拋出含錯誤內容的例外 */
+async function discordApi(env: Env, method: string, path: string, body?: unknown): Promise<Response> {
+  const res = await fetch(`https://discord.com/api/v10${path}`, {
+    method,
+    headers: {
+      'Authorization': `Bot ${env.DISCORD_BOT_TOKEN}`,
+      ...body !== undefined ? { 'Content-Type': 'application/json' } : {},
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  // 50001：bot 不在伺服器或看不到頻道；50013：缺少權限；10008：訊息不存在
+  if (!res.ok) throw new Error(`Discord 回應 ${res.status}：${await res.text()}`);
+  return res;
+}
+
 /** 以 bot 身分在通知頻道發出訊息；bot 需能在該頻道檢視與傳送訊息（邀請網址見 README） */
 async function sendDiscord(env: Env, content: string): Promise<void> {
-  const res = await fetch(`https://discord.com/api/v10/channels/${env.DISCORD_NOTIFY_CHANNEL_ID}/messages`, {
-    method: 'POST',
-    headers: { 'Authorization': `Bot ${env.DISCORD_BOT_TOKEN}`, 'Content-Type': 'application/json' },
-    // 不解析訊息中的 @everyone 等提及，避免回報內容（錯誤訊息）觸發
-    body: JSON.stringify({ content, allowed_mentions: { parse: [] } }),
-  });
-  // 50001：bot 不在伺服器或看不到頻道；50013：缺少傳送訊息的權限
-  if (!res.ok) throw new Error(`Discord 回應 ${res.status}：${await res.text()}`);
+  // 不解析訊息中的 @everyone 等提及，避免回報內容（錯誤訊息）觸發
+  await discordApi(env, 'POST', `/channels/${env.DISCORD_NOTIFY_CHANNEL_ID}/messages`,
+    { content, allowed_mentions: { parse: [] } });
 }
 
 /** 同一個 key 只通知一次：搶先在 notifications 寫入 key 的請求才送出，送出失敗時移除 key 以便之後重試 */
@@ -206,16 +217,24 @@ async function verifyDiscord(request: Request, body: string, publicKey: string):
 interface Interaction {
   /** 1 為 PING（設定 Endpoint 時的測試），2 為斜線指令，3 為按鈕等訊息元件 */
   type: number,
+  application_id: string,
+  /** 用於事後更新回覆，有效 15 分鐘 */
+  token: string,
+  guild_id?: string,
+  /** 指令或按鈕所在的頻道 */
+  channel_id?: string,
   /** 斜線指令為 name，按鈕為 custom_id */
   data?: { name?: string, custom_id?: string },
   /** 在伺服器中才有；permissions 為點擊者在該頻道的權限（十進位字串的位元旗標） */
   member?: { permissions: string },
+  /** 按鈕所在的訊息 */
+  message?: { id: string },
 }
 
 /** 管理員權限（ADMINISTRATOR）的位元，與斜線指令的 default_member_permissions: '0' 一致 */
 const ADMINISTRATOR = 1n << 3n;
 
-/** 面板按鈕的 custom_id；../scripts/post-panel.mjs 發出的面板使用同一個值 */
+/** 面板按鈕的 custom_id；改變時，先前發出的面板按鈕會失效，須以 /panel 重新發出 */
 const PANEL_REFRESH = 'stats-refresh';
 
 /** 回報統計的訊息內容：日本時間最近一次週二 10:00 起的回報筆數與目前的資料庫大小 */
@@ -245,13 +264,63 @@ async function panelMessage(env: Env) {
   };
 }
 
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 300);
+
+/** 記錄目前的面板；ifNone 時只在還沒有紀錄時寫入 */
+const savePanel = (env: Env, channelId: string, messageId: string, ifNone = false) => env.DB.prepare(ifNone ?
+  'insert or ignore into discord_panel (id, channel_id, message_id) values (1, ?1, ?2)' :
+  'insert into discord_panel (id, channel_id, message_id) values (1, ?1, ?2) ' +
+  'on conflict (id) do update set channel_id = ?1, message_id = ?2').bind(channelId, messageId).run();
+
+/**
+ * /panel：在下指令的頻道發出新的面板，再刪除舊的面板。
+ * 先發出新的再刪除舊的，發出失敗時保留舊的面板。bot 需能在該頻道檢視與傳送訊息；刪除自己發出的訊息不需權限。
+ * 指令的回覆（只有下指令的人看得到）在完成後刪除；只有需要處理的情況才改為顯示說明。
+ */
+async function repostPanel(env: Env, interaction: Interaction): Promise<void> {
+  const channelId = interaction.channel_id!;
+  const notes: string[] = [];
+  try {
+    const { results: [ old ] } = await env.DB.prepare('select channel_id, message_id from discord_panel where id = 1')
+      .run<{ channel_id: string, message_id: string }>();
+    const res = await discordApi(env, 'POST', `/channels/${channelId}/messages`, await panelMessage(env));
+    const { id } = await res.json() as { id: string };
+    await savePanel(env, channelId, id);
+
+    if (old === undefined) {
+      notes.push('ℹ️ 已發出新的面板，但沒有舊面板的紀錄；頻道中若還有舊的面板，請手動刪除');
+    } else {
+      try {
+        await discordApi(env, 'DELETE', `/channels/${old.channel_id}/messages/${old.message_id}`);
+      } catch (error) {
+        // 10008：舊的面板已被手動刪除，不需處理
+        if (!errorText(error).includes('10008')) notes.push(`⚠️ 已發出新的面板，但刪除舊的面板失敗：${errorText(error)}`);
+      }
+    }
+  } catch (error) {
+    console.error('重新發出面板失敗', error);
+    notes.push(`❌ 發出面板失敗，舊的面板保留不變：${errorText(error)}`);
+  }
+
+  // 以 interaction token 刪除或更新延遲的回覆，不需 bot token
+  const url = `https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`;
+  const res = notes.length === 0 ?
+    await fetch(url, { method: 'DELETE' }) :
+    await fetch(url, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: notes.join('\n'), allowed_mentions: { parse: [] } }),
+    });
+  if (!res.ok) console.error('處理 /panel 的回覆失敗', res.status, await res.text());
+}
+
 /** 回覆互動：只有操作的人看得到（ephemeral），且不解析訊息中的提及 */
 const ephemeralReply = (content: string) => json(200, {
   type: 4, // CHANNEL_MESSAGE_WITH_SOURCE
   data: { content, flags: 64, allowed_mentions: { parse: [] } },
 }, {});
 
-async function handleInteraction(request: Request, env: Env): Promise<Response> {
+async function handleInteraction(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (request.method !== 'POST') return json(405, { message: '只接受 POST' }, { 'Allow': 'POST' });
   const body = await request.text();
   if (!await verifyDiscord(request, body, env.DISCORD_PUBLIC_KEY)) return json(401, { message: '簽章錯誤' }, {});
@@ -263,12 +332,23 @@ async function handleInteraction(request: Request, env: Env): Promise<Response> 
 
     case 2: // 斜線指令（是否可用由註冊時的 default_member_permissions 決定）
       if (interaction.data?.name === 'stats') return ephemeralReply((await statsContent(env, Date.now())).join('\n'));
+      if (interaction.data?.name === 'panel') {
+        if (!env.DISCORD_BOT_TOKEN) return ephemeralReply('Worker 未設定 DISCORD_BOT_TOKEN，無法發出面板');
+        // 呼叫多次 Discord API 可能超過 3 秒的回應期限：先回應「處理中」（只有下指令的人看得到），完成後刪除或更新（見 repostPanel）
+        ctx.waitUntil(repostPanel(env, interaction));
+        return json(200, { type: 5, data: { flags: 64 } }, {}); // DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE
+      }
       return ephemeralReply(`不支援的指令：${interaction.data?.name}`);
 
     case 3: { // 按鈕：看得到頻道的人都能點，因此自行檢查是否為管理員
       if (interaction.data?.custom_id !== PANEL_REFRESH) return ephemeralReply('不支援的操作');
       if (interaction.member === undefined || (BigInt(interaction.member.permissions) & ADMINISTRATOR) === 0n) {
         return ephemeralReply('只有伺服器管理員可以查詢');
+      }
+      // 還沒有面板紀錄時（例如加入 /panel 之前發出的面板），以被點擊的面板作為目前的面板，之後 /panel 才能刪除它
+      if (interaction.channel_id !== undefined && interaction.message !== undefined) {
+        ctx.waitUntil(savePanel(env, interaction.channel_id, interaction.message.id, true)
+          .catch(error => console.error('記錄面板失敗', error)));
       }
       return json(200, { type: 7, data: await panelMessage(env) }, {}); // UPDATE_MESSAGE：更新面板本身
     }
@@ -284,7 +364,7 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     // Discord 的請求不帶 Origin，以簽章驗證來源
     if (new URL(request.url).pathname === '/interactions' && env.DISCORD_PUBLIC_KEY !== '') {
-      return handleInteraction(request, env);
+      return handleInteraction(request, env, ctx);
     }
 
     const origin = request.headers.get('Origin');

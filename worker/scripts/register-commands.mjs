@@ -11,8 +11,13 @@ const commands = [
     // 預設只有管理員可用，可在伺服器設定 → 整合中開放給其他身分組
     default_member_permissions: '0',
   },
+  {
+    name: 'panel',
+    // 實際動作：在此頻道發出新的面板，再刪除舊的面板（見 ../src/index.ts 的 repostPanel）
+    description: '重新置底回報統計面板',
+    default_member_permissions: '0',
+  },
 ];
-// 回報統計面板不是斜線指令，由 post-panel.mjs 以 bot 發出
 
 const { DISCORD_APP_ID, DISCORD_GUILD_ID, DISCORD_BOT_TOKEN } = process.env;
 if (!DISCORD_APP_ID || !DISCORD_GUILD_ID || !DISCORD_BOT_TOKEN) {

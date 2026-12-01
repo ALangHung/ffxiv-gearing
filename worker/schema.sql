@@ -49,6 +49,13 @@ create table if not exists notifications (
   sent_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) strict;
 
+-- 目前的回報統計面板（見 src/index.ts 的 repostPanel）：只有一筆，/panel 重新發出面板時據此刪除舊的面板
+create table if not exists discord_panel (
+  id integer primary key check (id = 1),
+  channel_id text not null,
+  message_id text not null
+) strict;
+
 -- id 從 1001 開始：先前存在 Supabase 的回報（id 不到 1000）已存入 ../test/optimizer/field-cases，
 -- 重播腳本以已保存的最大 id 作為取回進度，新資料庫的 id 必須接續在這之後。
 -- 利用 autoincrement 不會產生小於曾用過最大 id 的特性：新增一筆 id 1000 的資料後立即刪除。
