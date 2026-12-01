@@ -1,8 +1,11 @@
 # NPM
 node_modules/
 
-# Local secrets（Supabase 金鑰等）
+# Local secrets（Cloudflare API Token 等）
 .env.local
+
+# Worker 本機開發的 D1 資料與暫存檔
+.wrangler/
 
 # Build
 /dist/

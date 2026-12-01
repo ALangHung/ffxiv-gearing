@@ -27,7 +27,7 @@ export interface OptimizerReportInput {
   foods: { data: G.Food, equipped: boolean }[],
 }
 
-/** 資料庫中的一筆回報（欄位名稱與 supabase/optimizer_reports.sql 相同） */
+/** 資料庫中的一筆回報（欄位名稱與 worker/schema.sql 相同） */
 export interface OptimizerReportRow {
   id?: number,
   created_at?: string,

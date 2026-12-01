@@ -1,0 +1,13 @@
+{
+  // Worker 由 wrangler 打包，這裡只做型別檢查；Workers 執行環境的 API 與 Web Worker 相近，以 webworker 的型別代替
+  "compilerOptions": {
+    "target": "es2022",
+    "lib": ["es2022", "webworker"],
+    "module": "preserve",
+    "types": [],
+    "noEmit": true,
+    "strict": true,
+    "verbatimModuleSyntax": true
+  },
+  "include": ["src/*.ts"]
+}

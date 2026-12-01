@@ -1,11 +1,11 @@
-// 使用者回報的配裝最佳化問題（計算過久或失敗，見 src/optimizerReport.ts）：從 Supabase 取回並保存在專案中，
+// 使用者回報的配裝最佳化問題（計算過久或失敗，見 src/optimizerReport.ts）：從 D1 取回並保存在專案中，
 // 作為演算法改良時可重複驗證的案例集。
 //
 // 用法：
-//   npm run test-optimizer-replay                     從 Supabase 取回上次之後的新回報，存入 field-cases/ 並以目前版本重播新案例
+//   npm run test-optimizer-replay                     從 D1 取回上次之後的新回報，存入 field-cases/ 並以目前版本重播新案例
 //   npm run test-optimizer-replay -- --cases          重播 field-cases/ 中的所有案例，與記錄的結果比對（回歸測試）
 //   npm run test-optimizer-replay -- --cases --update 重播後把記錄的結果更新為目前版本的結果（確認演算法改動符合預期後使用）
-//   npm run test-optimizer-replay -- --file=<檔案>    改從本機 JSON 匯入回報（Supabase 匯出的資料列陣列）
+//   npm run test-optimizer-replay -- --file=<檔案>    改從本機 JSON 匯入回報（資料列陣列；D1 與先前 Supabase 匯出的格式皆可）
 //   npm run test-optimizer-replay -- --filter=PCT     只重播指定職業
 //   npm run test-optimizer-replay -- --reference      另外以舊版（reference.ts）重算並比對傷害
 //   npm run test-optimizer-replay -- --timeout=600    單次計算的逾時秒數（預設 600）
@@ -16,8 +16,8 @@
 // - 只保存演算法驗證需要的資料：不保存 User-Agent，環境資訊只留核心數與記憶體。
 // - 已保存資料列的最大 id 即為取回進度，下次只取回更新的資料列；計算的後續結果（完成、取消等）晚到時也會補進對應案例。
 //
-// 從 Supabase 取回需要環境變數 SUPABASE_URL 與 SUPABASE_SERVICE_ROLE_KEY（略過 RLS 讀取），
-// 可寫在專案根目錄的 .env.local（不納入版本控制）。service_role 金鑰擁有完整權限，不可放進前端或提交。
+// 從 D1 取回（Cloudflare API）需要環境變數 CLOUDFLARE_ACCOUNT_ID 與 CLOUDFLARE_D1_TOKEN（只需「D1 讀取」權限的 API Token），
+// 可寫在專案根目錄的 .env.local（不納入版本控制）；資料庫 ID 讀取自 worker/wrangler.jsonc。
 //
 // 與 compare.ts 相同，每次計算都在獨立的 Node 程序中執行（堆積上限 4 GB，接近瀏覽器的限制）。
 
@@ -25,6 +25,7 @@ import * as childProcess from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import JSON5 from 'json5';
 import * as current from '../../src/optimizer';
 import * as reference from './reference';
 import { deserializeOptimizerInput } from '../../src/optimizerReportFormat';
@@ -171,26 +172,50 @@ const expectedOf = (output: RunOutput): FieldExpected => ({
 const describeExpected = (expected: FieldExpected) => 'error' in expected ? `無法完成（${expected.error}）` :
   `${expected.damage.toFixed(4)}  GCD ${expected.gcd.toFixed(2)}  ${seconds(expected.elapsedMs)}`;
 
-// ---- 從 Supabase 取回回報
+// ---- 從 D1 取回回報
 
-async function fetchRows(query: string): Promise<OptimizerReportRow[]> {
-  // 後台顯示的 API URL 結尾帶有 /rest/v1/，貼上時一併去掉
-  const url = process.env.SUPABASE_URL?.replace(/(\/rest\/v1)?\/*$/, '');
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) {
-    throw new Error('需要環境變數 SUPABASE_URL 與 SUPABASE_SERVICE_ROLE_KEY（可寫在 .env.local），或以 --file 指定本機檔案');
+/** D1 的 JSON 欄位以 TEXT 儲存，取回時為字串；先前 Supabase 匯出的資料則已是物件 */
+function normalizeRow(row: Record<string, unknown>): OptimizerReportRow {
+  const parse = (value: unknown) => typeof value === 'string' ? JSON.parse(value) as unknown : value ?? undefined;
+  return { ...row, app: parse(row.app), client: parse(row.client), result: parse(row.result), input: parse(row.input) } as
+    OptimizerReportRow;
+}
+
+/** 資料庫 ID 與接收端 Worker 共用 worker/wrangler.jsonc 的設定 */
+function d1DatabaseId(): string {
+  // 打包後此檔案位於 test/optimizer/dist/ 底下
+  const configFile = path.resolve(path.dirname(__filename), '..', '..', '..', 'worker', 'wrangler.jsonc');
+  const config = JSON5.parse(fs.readFileSync(configFile, 'utf8')) as { d1_databases: { database_id: string }[] };
+  const id = config.d1_databases[0].database_id;
+  if (/^[0-]+$/.test(id)) throw new Error(`${configFile} 尚未填入 database_id`);
+  return id;
+}
+
+/** 以 Cloudflare API 查詢 id 大於 afterId 的資料列；附輸入的資料列較大，依 id 分頁取回 */
+async function fetchRows(afterId: number): Promise<OptimizerReportRow[]> {
+  const account = process.env.CLOUDFLARE_ACCOUNT_ID;
+  const token = process.env.CLOUDFLARE_D1_TOKEN;
+  if (!account || !token) {
+    throw new Error('需要環境變數 CLOUDFLARE_ACCOUNT_ID 與 CLOUDFLARE_D1_TOKEN（可寫在 .env.local），或以 --file 指定本機檔案');
   }
-  const headers: Record<string, string> = { apikey: key };
-  // 舊式 service_role key 為 JWT，需同時放在 Authorization；新式 secret key（sb_secret_…）只需 apikey
-  if (key.startsWith('eyJ')) headers['Authorization'] = `Bearer ${key}`;
+  const url = `https://api.cloudflare.com/client/v4/accounts/${account}/d1/database/${d1DatabaseId()}/query`;
   const rows: OptimizerReportRow[] = [];
-  const pageSize = 50;  // 附輸入的資料列較大，分頁取回
-  for (let offset = 0; ; offset += pageSize) {
-    const res = await fetch(`${url}/rest/v1/optimizer_reports?${query}&limit=${pageSize}&offset=${offset}`, { headers });
-    if (!res.ok) throw new Error(`Supabase 回應 ${res.status} ${res.statusText}：${await res.text()}`);
-    const page = await res.json() as OptimizerReportRow[];
+  const pageSize = 50;
+  for (let lastId = afterId; ;) {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sql: `select * from optimizer_reports where id > cast(?1 as integer) order by id limit ${pageSize}`,
+        params: [String(lastId)],
+      }),
+    });
+    if (!res.ok) throw new Error(`Cloudflare API 回應 ${res.status} ${res.statusText}：${await res.text()}`);
+    const data = await res.json() as { result: { results: Record<string, unknown>[] }[] };
+    const page = data.result[0].results.map(normalizeRow);
     rows.push(...page);
     if (page.length < pageSize) return rows;
+    lastId = page[page.length - 1].id!;
   }
 }
 
@@ -198,11 +223,12 @@ async function fetchRows(query: string): Promise<OptimizerReportRow[]> {
 async function loadRows(afterId: number): Promise<OptimizerReportRow[]> {
   const file = arg('file');
   if (file !== undefined) {
-    const data = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8')) as OptimizerReportRow[] | { rows: OptimizerReportRow[] };
-    return (Array.isArray(data) ? data : data.rows).filter(r => r.id === undefined || r.id > afterId);
+    const data = JSON.parse(fs.readFileSync(path.resolve(file), 'utf8')) as Record<string, unknown>[] |
+      { rows: Record<string, unknown>[] };
+    return (Array.isArray(data) ? data : data.rows).map(normalizeRow).filter(r => r.id === undefined || r.id > afterId);
   }
-  console.log(`從 Supabase 取回 id > ${afterId} 的回報…`);
-  return fetchRows(`select=*&id=gt.${afterId}&order=id.asc`);
+  console.log(`從 D1 取回 id > ${afterId} 的回報…`);
+  return fetchRows(afterId);
 }
 
 /** 同一次計算的後續結果摘要 */

@@ -1,8 +1,8 @@
-// 配裝最佳化的問題回報：計算過久或失敗時，自動把計算條件送到 Supabase，
+// 配裝最佳化的問題回報：計算過久或失敗時，自動把計算條件送到回報接收端（Cloudflare Worker + D1，見 worker/），
 // 供重播腳本（npm run test-optimizer-replay）取回分析、改進演算法。
 //
-// 建置時設定 SUPABASE_URL 與 SUPABASE_ANON_KEY 才會啟用（見 rspack.config.cjs，開發模式預設不啟用），
-// 啟用時介面會告知使用者。資料表與權限見 supabase/optimizer_reports.sql：anon 只能新增，無法讀取任何回報。
+// 建置時設定 REPORT_URL（接收端 Worker 的網址）才會啟用（見 rspack.config.cjs，開發模式預設不啟用），
+// 啟用時介面會告知使用者。接收端只能新增回報，無法讀取任何回報（見 worker/src/index.ts）。
 //
 // 回報流程（同一次計算的各筆回報以 run_id 串起，實作見 src/stores/Store.ts）：
 // - 計算超過 SLOW_THRESHOLD 仍未完成時送出 slow（附計算輸入）；
@@ -15,10 +15,9 @@ import type { OptimizerReportRow } from './optimizerReportFormat';
 declare const __VERSION__: string;
 declare const __PATCH__: string;
 declare const __COMMIT__: string;
-declare const __SUPABASE_URL__: string;
-declare const __SUPABASE_ANON_KEY__: string;
+declare const __REPORT_URL__: string;
 
-export const optimizerReportEnabled = __SUPABASE_URL__ !== '' && __SUPABASE_ANON_KEY__ !== '';
+export const optimizerReportEnabled = __REPORT_URL__ !== '';
 
 /** 計算超過此時間（毫秒）仍未完成時，自動回報 slow */
 export const SLOW_THRESHOLD = 30_000;
@@ -54,22 +53,15 @@ export function newOptimizerRunId(): string {
 
 /**
  * 新增一筆回報。keepalive 用於關閉頁面時送出（內容需小於 64 KB，因此只用於不附輸入的後續回報）。
- * 使用 return=minimal：anon 沒有讀取權限，要求回傳新增的資料會被 RLS 拒絕。
+ * 以字串送出（Content-Type 為 text/plain）且不加任何自訂標頭，屬於 CORS 簡單請求，不需預檢（preflight），
+ * 關閉頁面時以 keepalive 送出的回報也不受預檢影響。
  */
 export async function sendOptimizerReport(row: OptimizerReportRow, keepalive = false): Promise<void> {
   if (!optimizerReportEnabled) throw new Error('未設定回報服務');
   if (reportCount >= MAX_REPORTS_PER_PAGE) throw new Error('本頁面的回報次數已達上限');
   reportCount++;
-  const headers: Record<string, string> = {
-    'apikey': __SUPABASE_ANON_KEY__,
-    'Content-Type': 'application/json',
-    'Prefer': 'return=minimal',
-  };
-  // 舊式 anon key 為 JWT，需同時放在 Authorization；新式 publishable key（sb_publishable_…）只需 apikey
-  if (__SUPABASE_ANON_KEY__.startsWith('eyJ')) headers['Authorization'] = `Bearer ${__SUPABASE_ANON_KEY__}`;
-  const res = await fetch(`${__SUPABASE_URL__}/rest/v1/optimizer_reports`, {
+  const res = await fetch(`${__REPORT_URL__}/reports`, {
     method: 'POST',
-    headers,
     body: JSON.stringify(row),
     keepalive,
   });

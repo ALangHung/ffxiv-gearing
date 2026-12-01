@@ -1,5 +1,5 @@
 module.exports = {
-  ignorePatterns: ['/dist', '/data/in', '/data/out'],
+  ignorePatterns: ['/dist', '/data/in', '/data/out', '.wrangler'],
   extends: [
     'alloy',
     'alloy/react',

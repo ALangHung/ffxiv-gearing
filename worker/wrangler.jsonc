@@ -1,0 +1,20 @@
+// 配裝最佳化問題回報的接收端（說明見 src/index.ts）；重播腳本（../test/optimizer/replay.ts）也從這裡讀取 database_id
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ffxiv-gearing-reports",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ffxiv-gearing-reports",
+      // 執行 npx wrangler d1 create ffxiv-gearing-reports 後，填入輸出的 database_id
+      "database_id": "0864d57d-c504-4d88-90ad-1604bdd2ca2b"
+    }
+  ],
+  "vars": {
+    // 部署的網站與開發伺服器（rspack serve，見 ../rspack.config.cjs 的 REPORT_IN_DEV）
+    "ALLOWED_ORIGINS": "https://alanghung.github.io http://localhost:8714"
+  }
+}
