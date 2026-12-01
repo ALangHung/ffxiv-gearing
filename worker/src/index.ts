@@ -97,8 +97,6 @@ async function notifyOnce(env: Env, key: string, content: () => Promise<string>)
   }
 }
 
-const formatMB = (bytes: number) => `${(bytes / MB).toFixed(1)} MB`;
-
 /** 資料庫大小超過門檻時通知（只通知超過的最高門檻） */
 async function checkSize(env: Env, sizeBytes: number): Promise<void> {
   const thresholds = env.SIZE_ALERT_MB.split(/\s+/).map(Number).filter(n => n > 0).sort((a, b) => b - a);
@@ -110,11 +108,11 @@ async function checkSize(env: Env, sizeBytes: number): Promise<void> {
     const { results: [ stats ] } = await env.DB.prepare(`select count(*) as total,
       count(case when created_at >= ?1 then 1 end) as lastHour from optimizer_reports`).bind(hourAgo)
       .run<{ total: number, lastHour: number }>();
+    // 最高的門檻以 🚨 標示，其餘以 ⚠️ 標示
     return [
-      `⚠️ 配裝最佳化回報的 D1 資料庫已超過 ${threshold} MB` +
-        `（目前 ${formatMB(sizeBytes)}，免費方案上限 ${D1_FREE_LIMIT_MB} MB）。`,
+      `${threshold === thresholds[0] ? '🚨' : '⚠️'} 資料庫已超過 ${threshold} MB`,
+      `目前 ${(sizeBytes / MB).toFixed(1)} / ${D1_FREE_LIMIT_MB} MB`,
       `共 ${stats.total} 筆回報，最近一小時新增 ${stats.lastHour} 筆。`,
-      '請確認是否有大量異常回報，必要時清理資料。（同一門檻每天最多通知一次）',
     ].join('\n');
   });
 }
@@ -122,11 +120,7 @@ async function checkSize(env: Env, sizeBytes: number): Promise<void> {
 /** 寫入失敗時通知 */
 async function reportFailure(env: Env, message: string): Promise<void> {
   const hour = new Date().toISOString().slice(0, 13);
-  await notifyOnce(env, `error-${hour}`, async () => [
-    '❌ 配裝最佳化回報寫入 D1 失敗，回報目前可能無法保存。',
-    `錯誤：${message.slice(0, 500)}`,
-    '（每小時最多通知一次）',
-  ].join('\n'));
+  await notifyOnce(env, `error-${hour}`, async () => `❌ 回報寫入失敗\n${message.slice(0, 500)}`);
 }
 
 // ---- 請求處理
