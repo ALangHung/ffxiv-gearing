@@ -1,8 +1,9 @@
 # NPM
 node_modules/
 
-# Local secrets（Cloudflare API Token 等）
+# Local secrets（Cloudflare API Token 等；.dev.vars 為 wrangler dev 讀取的 Worker secret）
 .env.local
+.dev.vars
 
 # Worker 本機開發的 D1 資料與暫存檔
 .wrangler/

@@ -168,11 +168,7 @@ npm run deploy                                 # 部署 Worker，完成後會顯
 
 之後修改 Worker 程式或允許的來源（`wrangler.jsonc` 的 `ALLOWED_ORIGINS`）時，重新執行 `npm run deploy` 即可。本機測試可用 `npm run db:init` 與 `npm run dev`。
 
-**Discord 通知**：資料庫大小超過門檻（`wrangler.jsonc` 的 `SIZE_ALERT_MB`，預設 250 MB 與 400 MB，免費方案上限 500 MB）時每天最多通知一次，寫入失敗時每小時最多通知一次；另外每週二 10:00（日本時間，`wrangler.jsonc` 的 `triggers`）通知過去一週的回報筆數與資料庫大小。通知送到 Discord 頻道的 Webhook，網址以 secret 保存，不放在專案中：
-
-```bash
-npx wrangler secret put DISCORD_WEBHOOK_URL   # 在 worker/ 目錄執行，依提示貼上 Webhook 網址
-```
+**Discord 通知**：資料庫大小超過門檻（`wrangler.jsonc` 的 `SIZE_ALERT_MB`，預設 250 MB 與 400 MB，免費方案上限 500 MB）時每天最多通知一次，寫入失敗時每小時最多通知一次；另外每週二 10:00（日本時間，`wrangler.jsonc` 的 `triggers`）通知過去一週的回報筆數與資料庫大小。通知由下方的 Discord bot 發到 `wrangler.jsonc` 的 `DISCORD_NOTIFY_CHANNEL_ID` 頻道（設定方式見下方第 6 步）。
 
 **Discord 查詢**：查詢日本時間最近一次週二 10:00（即上次每週摘要）起的回報筆數與目前的資料庫大小，只有伺服器管理員可用。
 
@@ -183,9 +179,16 @@ npx wrangler secret put DISCORD_WEBHOOK_URL   # 在 worker/ 目錄執行，依�
 
 1. 在 [Discord Developer Portal](https://discord.com/developers/applications) 建立 Application，將 **General Information** 的 Public Key 填入 `wrangler.jsonc` 的 `DISCORD_PUBLIC_KEY`，執行 `npm run deploy`。
 2. 在同一頁把 **Interactions Endpoint URL** 設為 `https://<Worker 網址>/interactions` 並儲存（Discord 會先測試簽章驗證，通過才能儲存）。
-3. 以 `https://discord.com/oauth2/authorize?client_id=<Application ID>&scope=bot+applications.commands&permissions=3072` 將 Application 與 bot 加入伺服器（3072 為檢視頻道與傳送訊息，用於發出面板）。
-4. 在專案根目錄的 `.env.local` 設定 `DISCORD_APP_ID`、`DISCORD_GUILD_ID`（伺服器 ID）、`DISCORD_BOT_TOKEN`（**Bot** 頁面的 Token，只在本機腳本使用，不放進 Worker），在 `worker/` 目錄執行 `npm run commands:register` 註冊斜線指令。
+3. 以 `https://discord.com/oauth2/authorize?client_id=<Application ID>&scope=bot+applications.commands&permissions=3072` 將 Application 與 bot 加入伺服器（3072 為檢視頻道與傳送訊息，用於發出面板與通知）。
+4. 在專案根目錄的 `.env.local` 設定 `DISCORD_APP_ID`、`DISCORD_GUILD_ID`（伺服器 ID）、`DISCORD_BOT_TOKEN`（**Bot** 頁面的 Token），在 `worker/` 目錄執行 `npm run commands:register` 註冊斜線指令。
 5. 在 `.env.local` 設定 `DISCORD_PANEL_CHANNEL_ID`（在頻道名稱上按右鍵 → 複製頻道 ID），在 `worker/` 目錄執行 `npm run panel:post` 發出面板（或以 `npm run panel:post -- <頻道 ID>` 發到其他頻道），再於 Discord 中釘選該訊息。
+6. 通知：將通知頻道的 ID 填入 `wrangler.jsonc` 的 `DISCORD_NOTIFY_CHANNEL_ID`，並將同一個 bot Token 存成 Worker 的 secret（加密保存在 Cloudflare，不放在專案中），再執行 `npm run deploy`。私人頻道需另外讓 bot 能檢視與傳送訊息。
+
+   ```bash
+   npx wrangler secret put DISCORD_BOT_TOKEN   # 在 worker/ 目錄執行，依提示貼上 Token
+   ```
+
+   重設 Token 後，`.env.local` 與 Worker secret 都要更新。本機以 `npm run dev` 測試通知時，Token 寫在 `worker/.dev.vars`（`DISCORD_BOT_TOKEN=...`，已排除於版本控制）。
 
 
 ## 更新紀錄

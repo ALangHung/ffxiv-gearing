@@ -4,7 +4,7 @@
 // 免費方案每次請求只有 10 ms CPU 時間，而計算輸入可達數百 KB，因此 Worker 不解析回報內容：
 // 原始 JSON 直接交給 D1，以 JSON 函式拆成各欄位，內容是否合法由資料表的 CHECK 約束判斷（等待 D1 的時間不計入 CPU 時間）。
 //
-// 通知（設定 DISCORD_WEBHOOK_URL 這個 secret 才會啟用）：
+// 通知（由 bot 發到 DISCORD_NOTIFY_CHANNEL_ID 頻道；設定 DISCORD_BOT_TOKEN 這個 secret 且頻道 ID 不為空字串才會啟用）：
 // - 新增回報後資料庫大小超過 SIZE_ALERT_MB 的門檻時，每個門檻每天最多通知一次；
 // - 寫入失敗（回應 500，例如資料庫已滿）時，每小時最多通知一次；
 // - 每週摘要：排程（wrangler.jsonc 的 triggers，日本時間每週二 10:00）通知過去一週的回報筆數與資料庫大小。
@@ -46,8 +46,10 @@ interface Env {
   ALLOWED_ORIGINS: string,
   /** 資料庫大小的通知門檻（MB），以空白分隔 */
   SIZE_ALERT_MB: string,
-  /** Discord 頻道的 Webhook 網址（secret），未設定時不通知 */
-  DISCORD_WEBHOOK_URL?: string,
+  /** Discord bot 的 Token（secret），用於主動發出通知；未設定時不通知 */
+  DISCORD_BOT_TOKEN?: string,
+  /** 通知發送的頻道 ID；空字串時不通知 */
+  DISCORD_NOTIFY_CHANNEL_ID: string,
   /** Discord Application 的 Public Key（十六進位），用於驗證斜線指令的簽章；空字串時不受理斜線指令 */
   DISCORD_PUBLIC_KEY: string,
 }
@@ -85,19 +87,21 @@ function json(status: number, body: unknown, headers: Record<string, string>): R
 /** D1 無法使用（例如資料庫已滿）時，改以記憶體記錄已通知的 key；只在同一個 isolate 內有效，用於避免連續大量通知 */
 const notifiedInMemory = new Set<string>();
 
+/** 以 bot 身分在通知頻道發出訊息；bot 需能在該頻道檢視與傳送訊息（邀請網址見 README） */
 async function sendDiscord(env: Env, content: string): Promise<void> {
-  const res = await fetch(env.DISCORD_WEBHOOK_URL!, {
+  const res = await fetch(`https://discord.com/api/v10/channels/${env.DISCORD_NOTIFY_CHANNEL_ID}/messages`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Authorization': `Bot ${env.DISCORD_BOT_TOKEN}`, 'Content-Type': 'application/json' },
     // 不解析訊息中的 @everyone 等提及，避免回報內容（錯誤訊息）觸發
-    body: JSON.stringify({ username: '配裝器回報警示', content, allowed_mentions: { parse: [] } }),
+    body: JSON.stringify({ content, allowed_mentions: { parse: [] } }),
   });
+  // 50001：bot 不在伺服器或看不到頻道；50013：缺少傳送訊息的權限
   if (!res.ok) throw new Error(`Discord 回應 ${res.status}：${await res.text()}`);
 }
 
 /** 同一個 key 只通知一次：搶先在 notifications 寫入 key 的請求才送出，送出失敗時移除 key 以便之後重試 */
 async function notifyOnce(env: Env, key: string, content: () => Promise<string>): Promise<void> {
-  if (env.DISCORD_WEBHOOK_URL === undefined || env.DISCORD_WEBHOOK_URL === '') return;
+  if (!env.DISCORD_BOT_TOKEN || env.DISCORD_NOTIFY_CHANNEL_ID === '') return;
   let claimedInDb = false;
   try {
     const { meta } = await env.DB.prepare('insert or ignore into notifications (key) values (?1)').bind(key).run();
